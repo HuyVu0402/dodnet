@@ -17,10 +17,21 @@ import torch.distributed as dist
 from torch import Tensor
 
 # needed due to empty tensor bug in pytorch and torchvision 0.5
+
 import torchvision
-if float(torchvision.__version__[:3]) < 0.7:
-    from torchvision.ops import _new_empty_tensor
-    from torchvision.ops.misc import _output_size
+
+def _new_empty_tensor(x, shape):
+    return x.new_empty(shape)
+
+def _output_size(dim, input, size, scale_factor):
+    assert dim == 2
+    if size is not None:
+        return size
+    assert scale_factor is not None
+    # Xử lý list scale_factor
+    scale_factors = [scale_factor, scale_factor] if isinstance(scale_factor, (int, float)) else scale_factor
+    return [int(input.size(i + 2) * scale_factors[i]) for i in range(2)]
+
 
 
 class SmoothedValue(object):

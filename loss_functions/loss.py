@@ -34,7 +34,10 @@ class DiceLoss4MOTS(nn.Module):
     def __init__(self, weight=None, ignore_index=None, num_classes=3, **kwargs):
         super(DiceLoss4MOTS, self).__init__()
         self.kwargs = kwargs
-        self.weight = weight
+        self.register_buffer(
+            "weight",
+            None if weight is None else torch.as_tensor(weight, dtype=torch.float32)
+        )
         self.ignore_index = ignore_index
         self.num_classes = num_classes
         self.dice = BinaryDiceLoss(**self.kwargs)
@@ -42,15 +45,15 @@ class DiceLoss4MOTS(nn.Module):
     def forward(self, predict, target):
         
         total_loss = []
-        predict = F.sigmoid(predict)
+        predict = torch.sigmoid(predict)
 
         for i in range(self.num_classes):
             if i != self.ignore_index:
                 dice_loss = self.dice(predict[:, i], target[:, i])
                 if self.weight is not None:
-                    assert self.weight.shape[0] == self.num_classes, \
+                    assert self.weight.numel() == self.num_classes, \
                         'Expect weight shape [{}], get[{}]'.format(self.num_classes, self.weight.shape[0])
-                    dice_loss *= self.weights[i]
+                    dice_loss *= self.weight[i]
                 total_loss.append(dice_loss)
 
         total_loss = torch.stack(total_loss)
@@ -59,11 +62,15 @@ class DiceLoss4MOTS(nn.Module):
         return total_loss.sum()/total_loss.shape[0]
 
 class CELoss4MOTS(nn.Module):
-    def __init__(self, ignore_index=None,num_classes=3, **kwargs):
+    def __init__(self, ignore_index=None, num_classes=3, weight=None, **kwargs):
         super(CELoss4MOTS, self).__init__()
         self.kwargs = kwargs
         self.num_classes = num_classes
         self.ignore_index = ignore_index
+        self.register_buffer(
+            "weight",
+            None if weight is None else torch.as_tensor(weight, dtype=torch.float32)
+        )
         self.criterion = nn.BCEWithLogitsLoss(reduction='none')
 
     def weight_function(self, mask):
@@ -86,6 +93,10 @@ class CELoss4MOTS(nn.Module):
                 ce_loss = torch.mean(ce_loss, dim=[1,2,3])
 
                 ce_loss_avg = ce_loss[target[:, i, 0, 0, 0] != -1].sum() / ce_loss[target[:, i, 0, 0, 0] != -1].shape[0]
+                if self.weight is not None:
+                    assert self.weight.numel() == self.num_classes, \
+                        'Expect weight shape [{}], get[{}]'.format(self.num_classes, self.weight.shape[0])
+                    ce_loss_avg *= self.weight[i]
 
                 total_loss.append(ce_loss_avg)
 

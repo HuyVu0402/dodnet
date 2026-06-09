@@ -13,7 +13,6 @@ from .logger import get_logger
 
 logger = get_logger()
 
-
 def reduce_tensor(tensor, dst=0, op=dist.ReduceOp.SUM, world_size=1):
     tensor = tensor.clone()
     dist.reduce(tensor, dst, op)
@@ -21,7 +20,6 @@ def reduce_tensor(tensor, dst=0, op=dist.ReduceOp.SUM, world_size=1):
         tensor.div_(world_size)
 
     return tensor
-
 
 def all_reduce_tensor(tensor, op=dist.ReduceOp.SUM, world_size=1, norm=True):
     tensor = tensor.clone()
@@ -31,9 +29,7 @@ def all_reduce_tensor(tensor, op=dist.ReduceOp.SUM, world_size=1, norm=True):
 
     return tensor
 
-
 def extant_file(x):
     if not os.path.exists(x):
         raise argparse.ArgumentTypeError("{0} does not exist".format(x))
     return x
-

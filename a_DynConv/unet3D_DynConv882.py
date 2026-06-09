@@ -35,8 +35,6 @@ def conv3x3x3(in_planes, out_planes, kernel_size=(3,3,3), stride=(1,1,1), paddin
         return nn.Conv3d(in_planes, out_planes, kernel_size=kernel_size, stride=stride, padding=padding, dilation=dilation, bias=bias)
 
 
-
-
 class NoBottleneck(nn.Module):
     def __init__(self, inplanes, planes, stride=1, dilation=1, downsample=None, fist_dilation=1, multi_grid=1, weight_std=False):
         super(NoBottleneck, self).__init__()
@@ -135,12 +133,19 @@ class unet3D(nn.Module):
 
         return nn.Sequential(*layers)
 
-    def encoding_task(self, task_id):
-        N = task_id.shape[0]
-        task_encoding = torch.zeros(size=(N, 7))
-        for i in range(N):
-            task_encoding[i, task_id[i]]=1
-        return task_encoding.cuda()
+    def encoding_task(self, task_id, device):
+        task_id_t = torch.as_tensor(task_id, device=device)
+
+        # task_id is expected to be shape [N] with values in [0..6]
+        if task_id_t.dim() == 0:
+            task_id_t = task_id_t.view(1)
+
+        task_id_t = task_id_t.long()
+
+        n = int(task_id_t.shape[0])
+        task_encoding = torch.zeros((n, 7), device=device, dtype=torch.float32)
+        task_encoding.scatter_(1, task_id_t.view(-1, 1).clamp(0, 6), 1.0)
+        return task_encoding
 
     def parse_dynamic_params(self, params, channels, weight_nums, bias_nums):
         assert params.dim() == 2
@@ -181,6 +186,25 @@ class unet3D(nn.Module):
                 x = F.relu(x)
         return x
 
+    def mask_unavailable_logits(self, logits, task_id):
+        task_id_t = torch.as_tensor(task_id, device=logits.device)
+        if task_id_t.dim() == 0:
+            task_id_t = task_id_t.view(1)
+        task_id_t = task_id_t.long().view(-1)
+
+        logits = logits.clone()
+
+        # Tasks 4/5 are tumor-only. Task 6 is spleen organ-only.
+        organ_unavailable = (task_id_t == 4) | (task_id_t == 5)
+        tumor_unavailable = (task_id_t == 6)
+
+        if organ_unavailable.any():
+            logits[organ_unavailable, 0] = -20.0
+        if tumor_unavailable.any():
+            logits[tumor_unavailable, 1] = -20.0
+
+        return logits
+
     def forward(self, input, task_id):
 
         x = self.conv1(input)
@@ -201,7 +225,8 @@ class unet3D(nn.Module):
         x = self.fusionConv(x)
 
         # generate conv filters for classification layer
-        task_encoding = self.encoding_task(task_id)
+        # Ensure task encoding is on the same device as the feature maps.
+        task_encoding = self.encoding_task(task_id, device=input.device)
         task_encoding.unsqueeze_(2).unsqueeze_(2).unsqueeze_(2)
         x_feat = self.GAP(x)
         x_cond = torch.cat([x_feat, task_encoding], 1)
@@ -246,6 +271,7 @@ class unet3D(nn.Module):
         logits = self.heads_forward(head_inputs, weights, biases, N)
 
         logits = logits.reshape(-1, 2, D, H, W)
+        logits = self.mask_unavailable_logits(logits, task_id)
 
         return logits
 

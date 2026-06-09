@@ -1,0 +1,1521 @@
+tôi dùng đoạn code này để thay cho việc post processing cho spleen 
+# ==========================================================
+# FULL EVALUATION CELL
+# Spleen PP evaluation on train + test
+#
+# New PP logic:
+# raw prediction
+# -> upper_right ROI
+# -> find 2D components touching ROI edges
+# -> if multiple components touch edges, keep the one nearest ROI center
+# ==========================================================
+
+import os
+import sys
+import math
+import numpy as np
+import pandas as pd
+import nibabel as nib
+import torch
+
+from scipy.ndimage import gaussian_filter
+from skimage.measure import label as cc_label
+
+try:
+    from medpy.metric import hd95
+except Exception:
+    hd95 = None
+
+
+# ==========================================================
+# PATHS
+# ==========================================================
+
+PROJECT_DIR = "/kaggle/working/DoDNet_Project"
+
+TRAIN_SPLEEN_DIR = "/kaggle/working/0123456_spacing_same_train/6Spleen"
+TEST_SPLEEN_DIR  = "/kaggle/working/0123456_spacing_same_test/6Spleen"
+
+CKPT_PATH = "/kaggle/working/weight/MOTS_DynConv_weight_tumor_focus_continue_e17.pth"
+
+SAVE_CSV_PATH = "/kaggle/working/spleen_pp_metrics_train_test.csv"
+
+
+# ==========================================================
+# IMPORT MODEL
+# ==========================================================
+
+sys.path.append(PROJECT_DIR)
+sys.path.append(os.path.join(PROJECT_DIR, "a_DynConv"))
+
+from a_DynConv.unet3D_DynConv882 import UNet3D
+
+
+# ==========================================================
+# CONFIG
+# ==========================================================
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+TASK_ID = 6
+NUM_CLASSES = 2
+ORGAN_CHANNEL = 0
+
+INPUT_SIZE = (48, 192, 192)
+
+OVERLAP = 0.5
+THRESHOLD = 0.6
+
+# Upper-right ROI size
+ROI_H_RATIO = 0.30
+ROI_W_RATIO = 0.40
+
+
+# ==========================================================
+# HELPERS
+# ==========================================================
+
+def truncate_ct(ct):
+    ct = ct.astype(np.float32)
+    ct = np.clip(ct, -325, 325)
+    ct = ct / 325.0
+    return ct
+
+
+def dice_np(pred, gt):
+    pred = pred.astype(bool)
+    gt = gt.astype(bool)
+
+    return float(
+        (2 * np.logical_and(pred, gt).sum() + 1)
+        / (pred.sum() + gt.sum() + 1)
+    )
+
+
+def hd95_np(pred, gt, voxelspacing):
+    if hd95 is None:
+        return np.nan
+
+    pred = pred.astype(bool)
+    gt = gt.astype(bool)
+
+    if gt.sum() == 0 and pred.sum() == 0:
+        return 0.0
+
+    if gt.sum() == 0 or pred.sum() == 0:
+        return np.inf
+
+    try:
+        return float(hd95(pred, gt, voxelspacing=voxelspacing))
+    except Exception:
+        return np.nan
+
+from scipy.ndimage import binary_fill_holes, binary_closing, generate_binary_structure
+
+def fill_prediction_2d(pred_dhw):
+    filled = np.zeros_like(pred_dhw, dtype=np.uint8)
+    for z in range(pred_dhw.shape[0]):
+        filled[z] = binary_fill_holes(pred_dhw[z].astype(bool)).astype(np.uint8)
+    return filled
+
+def morph_close_2d(pred_dhw, iterations=1):
+    closed = np.zeros_like(pred_dhw, dtype=np.uint8)
+    structure = generate_binary_structure(rank=2, connectivity=2)
+    for z in range(pred_dhw.shape[0]):
+        closed[z] = binary_closing(pred_dhw[z].astype(bool), structure=structure, iterations=iterations).astype(np.uint8)
+    return closed
+
+def smooth_fill_prediction(pred_dhw, iterations=1):
+    pred = morph_close_2d(pred_dhw, iterations=iterations)
+    pred = fill_prediction_2d(pred)
+    return pred.astype(np.uint8)
+    
+def gaussian_importance(tile_size, sigma_scale=1 / 8):
+    tmp = np.zeros(tile_size, dtype=np.float32)
+
+    center = tuple(i // 2 for i in tile_size)
+    tmp[center] = 1
+
+    sigmas = [i * sigma_scale for i in tile_size]
+
+    g = gaussian_filter(
+        tmp,
+        sigmas,
+        mode="constant",
+        cval=0,
+    )
+
+    g = g / g.max()
+    g[g == 0] = g[g != 0].min()
+
+    return torch.from_numpy(
+        g.astype(np.float32)
+    )[None, None].to(DEVICE)
+
+
+def pad_to_tile(image_dhw, tile_size):
+    d, h, w = image_dhw.shape
+
+    td, th, tw = tile_size
+
+    pd = max(td - d, 0)
+    ph = max(th - h, 0)
+    pw = max(tw - w, 0)
+
+    padded = np.pad(
+        image_dhw,
+        ((0, pd), (0, ph), (0, pw)),
+        mode="constant",
+    )
+
+    return padded, (d, h, w)
+
+
+@torch.no_grad()
+def predict_sliding(
+    image_dhw,
+    tile_size=INPUT_SIZE,
+    overlap=OVERLAP,
+):
+    image_padded, original_shape = pad_to_tile(
+        image_dhw,
+        tile_size,
+    )
+
+    d, h, w = image_padded.shape
+
+    td, th, tw = tile_size
+
+    stride_d = math.ceil(td * (1 - overlap))
+    stride_h = math.ceil(th * (1 - overlap))
+    stride_w = math.ceil(tw * (1 - overlap))
+
+    n_d = math.ceil((d - td) / stride_d) + 1
+    n_h = math.ceil((h - th) / stride_h) + 1
+    n_w = math.ceil((w - tw) / stride_w) + 1
+
+    probs = torch.zeros(
+        (1, 2, d, h, w),
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+
+    counts = torch.zeros_like(probs)
+
+    gmap = gaussian_importance(tile_size)
+
+    task = torch.tensor(
+        [TASK_ID],
+        dtype=torch.long,
+        device=DEVICE,
+    )
+
+    total = n_d * n_h * n_w
+    counter = 0
+
+    for iz in range(n_d):
+        for iy in range(n_h):
+            for ix in range(n_w):
+
+                counter += 1
+
+                print(
+                    f"\rPatch {counter}/{total}",
+                    end=""
+                )
+
+                z0 = min(iz * stride_d, d - td)
+                y0 = min(iy * stride_h, h - th)
+                x0 = min(ix * stride_w, w - tw)
+
+                patch_np = image_padded[
+                    z0:z0+td,
+                    y0:y0+th,
+                    x0:x0+tw
+                ]
+
+                patch = torch.from_numpy(
+                    patch_np[None, None].astype(np.float32)
+                ).to(DEVICE)
+
+                if DEVICE.type == "cuda":
+                    with torch.amp.autocast("cuda"):
+                        pred = torch.sigmoid(
+                            model(patch, task)
+                        )
+                else:
+                    pred = torch.sigmoid(
+                        model(patch, task)
+                    )
+
+                probs[
+                    :,
+                    :,
+                    z0:z0+td,
+                    y0:y0+th,
+                    x0:x0+tw
+                ] += pred * gmap
+
+                counts[
+                    :,
+                    :,
+                    z0:z0+td,
+                    y0:y0+th,
+                    x0:x0+tw
+                ] += gmap
+
+    print()
+
+    probs = probs / counts.clamp_min(1e-6)
+
+    od, oh, ow = original_shape
+
+    probs = probs[:, :, :od, :oh, :ow]
+
+    return probs[0].cpu().numpy()
+
+from scipy.ndimage import binary_fill_holes, binary_closing, generate_binary_structure
+
+def fill_prediction_2d(pred_dhw):
+    filled = np.zeros_like(pred_dhw, dtype=np.uint8)
+    for z in range(pred_dhw.shape[0]):
+        filled[z] = binary_fill_holes(pred_dhw[z].astype(bool)).astype(np.uint8)
+    return filled
+
+def morph_close_2d(pred_dhw, iterations=1):
+    closed = np.zeros_like(pred_dhw, dtype=np.uint8)
+    structure = generate_binary_structure(rank=2, connectivity=2)
+    for z in range(pred_dhw.shape[0]):
+        closed[z] = binary_closing(pred_dhw[z].astype(bool), structure=structure, iterations=iterations).astype(np.uint8)
+    return closed
+
+def smooth_fill_prediction(pred_dhw, iterations=1):
+    pred = morph_close_2d(pred_dhw, iterations=iterations)
+    pred = fill_prediction_2d(pred)
+    return pred.astype(np.uint8)
+    
+# ==========================================================
+# POST-PROCESSING
+# upper_right ROI
+# + components touching 2 open edges
+# + if multiple, keep nearest ROI center
+# + 2D connected component per slice
+# ==========================================================
+
+def pp_nearest_anchor_component_2d(
+    mask_dhw,
+    h_ratio=0.30,
+    w_ratio=0.40,
+    min_area=50,
+    max_area_ratio=0.08,
+    max_dist_ratio=0.35,
+):
+    d, h, w = mask_dhw.shape
+
+    anchor_y = int(h * h_ratio)
+    anchor_x = int(w * w_ratio)
+
+    max_area = int(h * w * max_area_ratio)
+    max_dist2 = (h * max_dist_ratio) ** 2
+
+    pred_pp = np.zeros_like(mask_dhw, dtype=np.uint8)
+
+    kept_slices = 0
+    kept_voxels = 0
+
+    for z in range(d):
+        mask_2d = mask_dhw[z].astype(np.uint8)
+
+        if mask_2d.sum() == 0:
+            continue
+
+        lab = cc_label(mask_2d, connectivity=2)
+
+        best_id = None
+        best_score = 1e18
+
+        for cid in range(1, lab.max() + 1):
+            coords = np.argwhere(lab == cid)
+            area = coords.shape[0]
+
+            if area < min_area:
+                continue
+
+            if area > max_area:
+                continue
+
+            cy, cx = coords.mean(axis=0)
+
+            dist2 = (cy - anchor_y) ** 2 + (cx - anchor_x) ** 2
+
+            if dist2 > max_dist2:
+                continue
+
+            score = dist2 - 0.02 * area
+
+            if score < best_score:
+                best_score = score
+                best_id = cid
+
+        if best_id is not None:
+            pred_pp[z][lab == best_id] = 1
+            kept_slices += 1
+            kept_voxels += int((lab == best_id).sum())
+
+    debug = {
+        "anchor_y": anchor_y,
+        "anchor_x": anchor_x,
+        "kept_slices": kept_slices,
+        "kept_voxels": kept_voxels,
+    }
+
+    return pred_pp.astype(np.uint8), debug
+    
+# ==========================================================
+# LOAD MODEL
+# ==========================================================
+
+print("Loading model...")
+
+model = UNet3D(
+    num_classes=NUM_CLASSES,
+    weight_std=True,
+).to(DEVICE)
+
+ckpt = torch.load(
+    CKPT_PATH,
+    map_location="cpu",
+)
+
+state = (
+    ckpt["model"]
+    if isinstance(ckpt, dict) and "model" in ckpt
+    else ckpt
+)
+
+state = {
+    k[7:] if k.startswith("module.") else k: v
+    for k, v in state.items()
+}
+
+model.load_state_dict(
+    state,
+    strict=True,
+)
+
+model.eval()
+
+print("Loaded checkpoint:", CKPT_PATH)
+print("Device:", DEVICE)
+
+
+# ==========================================================
+# EVALUATE ONE CASE
+# ==========================================================
+
+def evaluate_one_case(
+    image_path,
+    label_path,
+    dataset_name,
+):
+    print(
+        f"\nProcessing: {dataset_name} | "
+        f"{os.path.basename(image_path)}"
+    )
+
+    image_nii = nib.load(image_path)
+    label_nii = nib.load(label_path)
+
+    if nib.aff2axcodes(image_nii.affine) != ("R", "A", "S"):
+        image_nii = nib.as_closest_canonical(image_nii)
+
+    if nib.aff2axcodes(label_nii.affine) != ("R", "A", "S"):
+        label_nii = nib.as_closest_canonical(label_nii)
+
+    image_hwd_raw = np.asanyarray(
+        image_nii.dataobj
+    ).astype(np.float32)
+
+    label_hwd = np.asanyarray(
+        label_nii.dataobj
+    ).astype(np.float32)
+
+    zooms = image_nii.header.get_zooms()[:3]
+
+    voxelspacing_dhw = (
+        zooms[2],
+        zooms[0],
+        zooms[1],
+    )
+
+    image_dhw = truncate_ct(
+        image_hwd_raw
+    ).transpose(2, 0, 1)
+
+    gt_organ = (
+        label_hwd == 1
+    ).astype(np.uint8).transpose(2, 0, 1)
+
+    # inference
+    pred_prob = predict_sliding(image_dhw)
+
+    organ_prob = pred_prob[ORGAN_CHANNEL]
+
+    pred_raw_full = (
+        organ_prob >= THRESHOLD
+    ).astype(np.uint8)
+
+    # post-processing
+    pred_pp, pp_debug = pp_nearest_anchor_component_2d(
+        pred_raw_full,
+        h_ratio=0.30,
+        w_ratio=0.40,
+        min_area=50,
+        max_area_ratio=0.08,
+        max_dist_ratio=0.35,
+    )
+
+    pred_pp = smooth_fill_prediction(pred_pp, iterations=1)
+
+    # metrics
+    dice_pp = dice_np(
+        pred_pp,
+        gt_organ,
+    )
+
+    hd_pp = hd95_np(
+        pred_pp,
+        gt_organ,
+        voxelspacing_dhw,
+    )
+
+    print(
+        f"Dice PP: {dice_pp:.4f} | "
+        f"HD95 PP: {hd_pp} | "
+        f"kept_slices: {pp_debug['kept_slices']} | "
+        f"kept_voxels: {pp_debug['kept_voxels']}"
+    )
+    return {
+        "dataset": dataset_name,
+        "case_name": os.path.basename(image_path),
+        "dice_pp": dice_pp,
+        "hd95_pp": hd_pp,
+        "anchor_y": pp_debug["anchor_y"],
+        "anchor_x": pp_debug["anchor_x"],
+        "kept_slices": pp_debug["kept_slices"],
+        "kept_voxels": pp_debug["kept_voxels"],
+    }
+
+
+# ==========================================================
+# RUN ALL CASES
+# ==========================================================
+
+all_results = []
+
+for dataset_name, spleen_dir in [
+    ("train", TRAIN_SPLEEN_DIR),
+    ("test", TEST_SPLEEN_DIR),
+]:
+
+    image_dir = os.path.join(
+        spleen_dir,
+        "imagesTr",
+    )
+
+    label_dir = os.path.join(
+        spleen_dir,
+        "labelsTr",
+    )
+
+    if not os.path.exists(image_dir):
+        image_dir = os.path.join(
+            spleen_dir,
+            "imagesTs",
+        )
+
+    if not os.path.exists(label_dir):
+        label_dir = os.path.join(
+            spleen_dir,
+            "labelsTs",
+        )
+
+    case_files = sorted([
+        f for f in os.listdir(image_dir)
+        if f.endswith(".nii")
+        or f.endswith(".nii.gz")
+    ])
+
+    print(f"\n========== {dataset_name.upper()} ==========")
+
+    print("Image dir:", image_dir)
+    print("Label dir:", label_dir)
+    print("Num cases:", len(case_files))
+
+    for case_name in case_files:
+
+        image_path = os.path.join(
+            image_dir,
+            case_name,
+        )
+
+        label_path = os.path.join(
+            label_dir,
+            case_name,
+        )
+
+        if not os.path.exists(label_path):
+            print(
+                f"Skip {case_name}: label not found"
+            )
+            continue
+
+        try:
+            result = evaluate_one_case(
+                image_path=image_path,
+                label_path=label_path,
+                dataset_name=dataset_name,
+            )
+
+            all_results.append(result)
+
+        except Exception as e:
+            print(
+                f"ERROR in {case_name}: {e}"
+            )
+
+
+# ==========================================================
+# SAVE CSV
+# ==========================================================
+
+df_results = pd.DataFrame(all_results)
+
+df_results.to_csv(
+    SAVE_CSV_PATH,
+    index=False,
+)
+
+print("\n========== DONE ==========")
+
+print("Saved CSV:", SAVE_CSV_PATH)
+display(df_results)
+
+# ==========================================================
+# Liver viewer with improved post-processing
+# Display: Original | Prediction after PP | Ground Truth
+# ==========================================================
+
+import os
+import sys
+import math
+import numpy as np
+import nibabel as nib
+import torch
+import matplotlib.pyplot as plt
+
+from scipy.ndimage import gaussian_filter
+from scipy.ndimage import binary_opening, generate_binary_structure
+from skimage.measure import label as cc_label
+from ipywidgets import interact, IntSlider
+from scipy.ndimage import binary_closing, binary_fill_holes
+
+try:
+    from medpy.metric import hd95
+except Exception:
+    hd95 = None
+
+
+# ==========================================================
+# PATHS
+# ==========================================================
+DATA_DIR = "/kaggle/working/0123456_spacing_same_test/0Liver"
+PROJECT_DIR = "/kaggle/working/DoDNet_Project"
+CKPT_PATH = "/kaggle/working/weight/MOTS_DynConv_weight_tumor_focus_continue_e17.pth"
+
+CASE_NAME = "liver_76.nii"
+
+IMAGE_PATH = os.path.join(DATA_DIR, "imagesTr", CASE_NAME)
+LABEL_PATH = os.path.join(DATA_DIR, "labelsTr", CASE_NAME)
+
+# ==========================================================
+# IMPORT MODEL
+# ==========================================================
+sys.path.append(PROJECT_DIR)
+sys.path.append(os.path.join(PROJECT_DIR, "a_DynConv"))
+
+from a_DynConv.unet3D_DynConv882 import UNet3D
+
+# ==========================================================
+# CONFIG
+# ==========================================================
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+TASK_ID = 0
+NUM_CLASSES = 2
+
+INPUT_SIZE = (48, 160, 160)
+OVERLAP = 0.5
+THRESHOLD = 0.5
+
+# Extra liver cleanup after author-style largest 3D CC
+USE_2D_OPENING = True
+OPENING_ITERATIONS = 1
+
+USE_2D_SMALL_COMPONENT_REMOVAL = True
+MIN_ORGAN_2D_AREA = 300
+
+USE_2D_CLOSE_FILL = True
+CLOSING_ITERATIONS = 2
+
+# ==========================================================
+# HELPERS
+# ==========================================================
+def truncate_ct(ct):
+    ct = ct.astype(np.float32)
+    ct = np.clip(ct, -325, 325)
+    ct = ct / 325.0
+    return ct
+
+def hd95_np(pred, gt, voxelspacing):
+    if hd95 is None:
+        return np.nan
+
+    pred = pred.astype(bool)
+    gt = gt.astype(bool)
+
+    if gt.sum() == 0 and pred.sum() == 0:
+        return 0.0
+
+    if gt.sum() == 0 or pred.sum() == 0:
+        return np.inf
+
+    try:
+        return float(hd95(pred, gt, voxelspacing=voxelspacing))
+    except Exception:
+        return np.nan
+
+def connected_components(mask):
+    return cc_label(mask.astype(np.uint8), connectivity=2)
+
+
+def keep_largest_components(mask, keep_num=1):
+    lab = connected_components(mask)
+
+    if lab.max() == 0:
+        return mask.astype(np.uint8)
+
+    counts = np.bincount(lab.ravel())
+    counts[0] = 0
+
+    keep_ids = np.argsort(counts)[::-1][:keep_num]
+    keep_ids = [i for i in keep_ids if counts[i] > 0]
+
+    if len(keep_ids) == 0:
+        return np.zeros_like(mask, dtype=np.uint8)
+
+    return np.isin(lab, keep_ids).astype(np.uint8)
+
+def close_fill_2d(mask_dhw, closing_iterations=2):
+    out = np.zeros_like(mask_dhw, dtype=np.uint8)
+    structure = generate_binary_structure(rank=2, connectivity=2)
+
+    for z in range(mask_dhw.shape[0]):
+        m = mask_dhw[z].astype(bool)
+
+        if m.sum() == 0:
+            continue
+
+        m = binary_closing(
+            m,
+            structure=structure,
+            iterations=closing_iterations,
+        )
+
+        m = binary_fill_holes(m)
+
+        out[z] = m.astype(np.uint8)
+
+    return out.astype(np.uint8)
+
+def open_2d(mask_dhw, iterations=1):
+    opened = np.zeros_like(mask_dhw, dtype=np.uint8)
+    structure = generate_binary_structure(rank=2, connectivity=1)
+
+    for z in range(mask_dhw.shape[0]):
+        opened[z] = binary_opening(
+            mask_dhw[z].astype(bool),
+            structure=structure,
+            iterations=iterations,
+        ).astype(np.uint8)
+
+    return opened.astype(np.uint8)
+
+
+def remove_small_2d_components(mask_dhw, min_area=300):
+    out = np.zeros_like(mask_dhw, dtype=np.uint8)
+
+    for z in range(mask_dhw.shape[0]):
+        lab = cc_label(mask_dhw[z].astype(np.uint8), connectivity=2)
+
+        if lab.max() == 0:
+            continue
+
+        for cid in range(1, lab.max() + 1):
+            area = np.sum(lab == cid)
+            if area >= min_area:
+                out[z][lab == cid] = 1
+
+    return out.astype(np.uint8)
+
+
+def remove_small_components(mask, min_size=50):
+    lab = connected_components(mask)
+
+    if lab.max() == 0:
+        return mask.astype(np.uint8)
+
+    out = mask.astype(np.uint8).copy()
+
+    for cid in range(1, lab.max() + 1):
+        if np.sum(lab == cid) <= min_size:
+            out[lab == cid] = 0
+
+    return out.astype(np.uint8)
+
+
+def keep_largest_2d_component_per_slice(mask_dhw, min_area=300):
+    out = np.zeros_like(mask_dhw, dtype=np.uint8)
+
+    for z in range(mask_dhw.shape[0]):
+        lab = cc_label(mask_dhw[z].astype(np.uint8), connectivity=2)
+        if lab.max() == 0:
+            continue
+
+        counts = np.bincount(lab.ravel())
+        counts[0] = 0
+
+        largest_id = int(counts.argmax())
+        if counts[largest_id] >= min_area:
+            out[z][lab == largest_id] = 1
+
+    return out.astype(np.uint8)
+
+def postprocess_liver(pred_raw):
+    organ = pred_raw[0].copy()
+    tumor = pred_raw[1].copy()
+
+    # 1. Author-style: keep largest 3D liver component
+    organ = keep_largest_components(organ, keep_num=1)
+
+    # 2. Slice-wise cleanup
+    organ = open_2d(organ, iterations=1)
+    organ = keep_largest_2d_component_per_slice(organ, min_area=300)
+
+    # 3. Make organ mask fuller/smoother slice by slice
+    if USE_2D_CLOSE_FILL:
+        organ = close_fill_2d(organ, closing_iterations=CLOSING_ITERATIONS)
+
+    # 4. Tumor only inside final organ
+    tumor = tumor * organ
+
+    # 5. Remove tiny tumor components
+    tumor = remove_small_components(tumor, min_size=50)
+
+    return np.stack([organ, tumor], axis=0).astype(np.uint8)
+
+def gaussian_importance(tile_size, sigma_scale=1 / 8):
+    tmp = np.zeros(tile_size, dtype=np.float32)
+    center = tuple(i // 2 for i in tile_size)
+    tmp[center] = 1
+
+    sigmas = [i * sigma_scale for i in tile_size]
+    g = gaussian_filter(tmp, sigmas, mode="constant", cval=0)
+    g = g / g.max()
+    g[g == 0] = g[g != 0].min()
+
+    return torch.from_numpy(g.astype(np.float32))[None, None].to(DEVICE)
+
+
+def pad_to_tile(image_dhw, tile_size):
+    d, h, w = image_dhw.shape
+    td, th, tw = tile_size
+
+    pd = max(td - d, 0)
+    ph = max(th - h, 0)
+    pw = max(tw - w, 0)
+
+    padded = np.pad(image_dhw, ((0, pd), (0, ph), (0, pw)), mode="constant")
+    return padded, (d, h, w)
+
+
+@torch.no_grad()
+def predict_sliding(image_dhw, tile_size=INPUT_SIZE, overlap=OVERLAP):
+    image_padded, original_shape = pad_to_tile(image_dhw, tile_size)
+
+    d, h, w = image_padded.shape
+    td, th, tw = tile_size
+
+    stride_d = math.ceil(td * (1 - overlap))
+    stride_h = math.ceil(th * (1 - overlap))
+    stride_w = math.ceil(tw * (1 - overlap))
+
+    n_d = math.ceil((d - td) / stride_d) + 1
+    n_h = math.ceil((h - th) / stride_h) + 1
+    n_w = math.ceil((w - tw) / stride_w) + 1
+
+    probs = torch.zeros((1, 2, d, h, w), dtype=torch.float32, device=DEVICE)
+    counts = torch.zeros_like(probs)
+
+    gmap = gaussian_importance(tile_size)
+    task = torch.tensor([TASK_ID], dtype=torch.long, device=DEVICE)
+
+    total = n_d * n_h * n_w
+    counter = 0
+
+    for iz in range(n_d):
+        for iy in range(n_h):
+            for ix in range(n_w):
+                counter += 1
+                print(f"\rPatch {counter}/{total}", end="")
+
+                z0 = min(iz * stride_d, d - td)
+                y0 = min(iy * stride_h, h - th)
+                x0 = min(ix * stride_w, w - tw)
+
+                patch_np = image_padded[z0:z0+td, y0:y0+th, x0:x0+tw]
+                patch = torch.from_numpy(patch_np[None, None].astype(np.float32)).to(DEVICE)
+
+                if DEVICE.type == "cuda":
+                    with torch.amp.autocast("cuda"):
+                        pred = torch.sigmoid(model(patch, task))
+                else:
+                    pred = torch.sigmoid(model(patch, task))
+
+                probs[:, :, z0:z0+td, y0:y0+th, x0:x0+tw] += pred * gmap
+                counts[:, :, z0:z0+td, y0:y0+th, x0:x0+tw] += gmap
+
+    print()
+    probs = probs / counts.clamp_min(1e-6)
+
+    od, oh, ow = original_shape
+    probs = probs[:, :, :od, :oh, :ow]
+
+    return probs[0].cpu().numpy()
+
+
+def dice_np(pred, gt):
+    pred = pred.astype(bool)
+    gt = gt.astype(bool)
+    return float((2 * np.logical_and(pred, gt).sum() + 1) / (pred.sum() + gt.sum() + 1))
+
+
+def overlay_mask(ax, mask, color, alpha=0.35):
+    rgba = np.zeros((*mask.shape, 4), dtype=np.float32)
+    rgba[..., 0] = color[0]
+    rgba[..., 1] = color[1]
+    rgba[..., 2] = color[2]
+    rgba[..., 3] = mask.astype(np.float32) * alpha
+    ax.imshow(rgba)
+
+# ==========================================================
+# LOAD MODEL
+# ==========================================================
+print("Loading model...")
+model = UNet3D(num_classes=NUM_CLASSES, weight_std=True).to(DEVICE)
+
+ckpt = torch.load(CKPT_PATH, map_location="cpu")
+state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+state = {k[7:] if k.startswith("module.") else k: v for k, v in state.items()}
+
+model.load_state_dict(state, strict=True)
+model.eval()
+
+print("Loaded checkpoint:", CKPT_PATH)
+print("Device:", DEVICE)
+
+# ==========================================================
+# LOAD CASE
+# ==========================================================
+print("Image:", IMAGE_PATH)
+print("Label:", LABEL_PATH)
+
+image_nii = nib.load(IMAGE_PATH)
+label_nii = nib.load(LABEL_PATH)
+
+if nib.aff2axcodes(image_nii.affine) != ("R", "A", "S"):
+    image_nii = nib.as_closest_canonical(image_nii)
+    print("Converted image to RAS")
+
+if nib.aff2axcodes(label_nii.affine) != ("R", "A", "S"):
+    label_nii = nib.as_closest_canonical(label_nii)
+    print("Converted label to RAS")
+
+image_hwd_raw = np.asanyarray(image_nii.dataobj).astype(np.float32)
+label_hwd = np.asanyarray(label_nii.dataobj).astype(np.float32)
+
+print("Orientation:", nib.aff2axcodes(image_nii.affine))
+print("Image HWD:", image_hwd_raw.shape)
+print("Label HWD:", label_hwd.shape)
+print("Unique labels:", np.unique(label_hwd))
+zooms = image_nii.header.get_zooms()[:3]
+voxelspacing_dhw = (zooms[2], zooms[0], zooms[1])
+print("HD95 spacing DHW:", voxelspacing_dhw)
+
+image_dhw_raw = image_hwd_raw.transpose(2, 0, 1)
+image_dhw = truncate_ct(image_hwd_raw).transpose(2, 0, 1)
+
+gt_organ = (label_hwd >= 1).astype(np.uint8).transpose(2, 0, 1)
+gt_tumor = (label_hwd == 2).astype(np.uint8).transpose(2, 0, 1)
+
+# ==========================================================
+# INFERENCE + PP
+# ==========================================================
+pred_prob = predict_sliding(image_dhw)
+
+pred_raw = (pred_prob >= THRESHOLD).astype(np.uint8)
+pred_pp = postprocess_liver(pred_raw)
+
+organ_dice_raw = dice_np(pred_raw[0], gt_organ)
+organ_dice_pp = dice_np(pred_pp[0], gt_organ)
+tumor_dice_raw = dice_np(pred_raw[1], gt_tumor)
+tumor_dice_pp = dice_np(pred_pp[1], gt_tumor)
+
+organ_hd95_raw = hd95_np(pred_raw[0], gt_organ, voxelspacing_dhw)
+organ_hd95_pp = hd95_np(pred_pp[0], gt_organ, voxelspacing_dhw)
+tumor_hd95_raw = hd95_np(pred_raw[1], gt_tumor, voxelspacing_dhw)
+tumor_hd95_pp = hd95_np(pred_pp[1], gt_tumor, voxelspacing_dhw)
+
+print("\n========== Dice ==========")
+print(f"Organ Dice raw: {organ_dice_raw:.4f}")
+print(f"Organ Dice pp : {organ_dice_pp:.4f}")
+print(f"Tumor Dice raw: {tumor_dice_raw:.4f}")
+print(f"Tumor Dice pp : {tumor_dice_pp:.4f}")
+
+print("\n========== HD95 ==========")
+print("Organ HD95 raw:", organ_hd95_raw)
+print("Organ HD95 pp :", organ_hd95_pp)
+print("Tumor HD95 raw:", tumor_hd95_raw)
+print("Tumor HD95 pp :", tumor_hd95_pp)
+
+
+print("\n========== Voxels ==========")
+print("GT organ :", int(gt_organ.sum()))
+print("PP organ :", int(pred_pp[0].sum()))
+print("GT tumor :", int(gt_tumor.sum()))
+print("PP tumor :", int(pred_pp[1].sum()))
+
+if gt_tumor.sum() > 0:
+    slice_scores = gt_tumor.sum(axis=(1, 2))
+elif pred_pp[1].sum() > 0:
+    slice_scores = pred_pp[1].sum(axis=(1, 2))
+else:
+    slice_scores = gt_organ.sum(axis=(1, 2))
+
+default_z = int(np.argmax(slice_scores))
+print("Default z:", default_z, "Total slices:", image_dhw_raw.shape[0])
+
+# ==========================================================
+# VIEWER - 3 columns: Original | PP Prediction | GT
+# ==========================================================
+def show_slice(z):
+    img = image_dhw_raw[z]
+    img_show = np.clip(img, -200, 250)
+
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+
+    axes[0].imshow(img_show, cmap="gray")
+    axes[0].set_title(f"Original | z={z}")
+    axes[0].axis("off")
+
+    axes[1].imshow(img_show, cmap="gray")
+    overlay_mask(axes[1], pred_pp[0, z], color=(0, 1, 0), alpha=0.35)
+    overlay_mask(axes[1], pred_pp[1, z], color=(1, 0, 0), alpha=0.55)
+    axes[1].set_title("Prediction after PP\norgan=green, tumor=red")
+    axes[1].axis("off")
+
+    axes[2].imshow(img_show, cmap="gray")
+    overlay_mask(axes[2], gt_organ[z], color=(0, 1, 0), alpha=0.35)
+    overlay_mask(axes[2], gt_tumor[z], color=(1, 0, 0), alpha=0.55)
+    axes[2].set_title("Ground Truth\norgan=green, tumor=red")
+    axes[2].axis("off")
+
+    plt.tight_layout()
+    plt.show()
+
+
+interact(
+    show_slice,
+    z=IntSlider(
+        value=default_z,
+        min=0,
+        max=image_dhw_raw.shape[0] - 1,
+        step=1,
+        description="z slice",
+        continuous_update=False,
+    )
+)
+
+# ==========================================================
+# Liver viewer with improved post-processing
+# Display: Original | Prediction after PP | Ground Truth
+# ==========================================================
+
+import os
+import sys
+import math
+import numpy as np
+import nibabel as nib
+import torch
+import matplotlib.pyplot as plt
+
+from scipy.ndimage import gaussian_filter
+from scipy.ndimage import binary_opening, generate_binary_structure
+from skimage.measure import label as cc_label
+from ipywidgets import interact, IntSlider
+from scipy.ndimage import binary_closing, binary_fill_holes
+
+try:
+    from medpy.metric import hd95
+except Exception:
+    hd95 = None
+
+
+# ==========================================================
+# PATHS
+# ==========================================================
+DATA_DIR = "/kaggle/working/0123456_spacing_same_test/0Liver"
+PROJECT_DIR = "/kaggle/working/DoDNet_Project"
+CKPT_PATH = "/kaggle/working/weight/MOTS_DynConv_weight_tumor_focus_continue_e17.pth"
+
+CASE_NAME = "liver_76.nii"
+
+IMAGE_PATH = os.path.join(DATA_DIR, "imagesTr", CASE_NAME)
+LABEL_PATH = os.path.join(DATA_DIR, "labelsTr", CASE_NAME)
+
+# ==========================================================
+# IMPORT MODEL
+# ==========================================================
+sys.path.append(PROJECT_DIR)
+sys.path.append(os.path.join(PROJECT_DIR, "a_DynConv"))
+
+from a_DynConv.unet3D_DynConv882 import UNet3D
+
+# ==========================================================
+# CONFIG
+# ==========================================================
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+TASK_ID = 0
+NUM_CLASSES = 2
+
+INPUT_SIZE = (48, 160, 160)
+OVERLAP = 0.5
+THRESHOLD = 0.5
+USE_PP = True
+
+# Extra liver cleanup after author-style largest 3D CC
+USE_2D_OPENING = True
+OPENING_ITERATIONS = 1
+
+USE_2D_SMALL_COMPONENT_REMOVAL = True
+MIN_ORGAN_2D_AREA = 300
+
+USE_2D_CLOSE_FILL = True
+CLOSING_ITERATIONS = 2
+
+# ==========================================================
+# HELPERS
+# ==========================================================
+def truncate_ct(ct):
+    ct = ct.astype(np.float32)
+    ct = np.clip(ct, -325, 325)
+    ct = ct / 325.0
+    return ct
+
+def hd95_np(pred, gt, voxelspacing):
+    if hd95 is None:
+        return np.nan
+
+    pred = pred.astype(bool)
+    gt = gt.astype(bool)
+
+    if gt.sum() == 0 and pred.sum() == 0:
+        return 0.0
+
+    if gt.sum() == 0 or pred.sum() == 0:
+        return np.inf
+
+    try:
+        return float(hd95(pred, gt, voxelspacing=voxelspacing))
+    except Exception:
+        return np.nan
+
+def connected_components(mask):
+    return cc_label(mask.astype(np.uint8), connectivity=2)
+
+
+def keep_largest_components(mask, keep_num=1):
+    lab = connected_components(mask)
+
+    if lab.max() == 0:
+        return mask.astype(np.uint8)
+
+    counts = np.bincount(lab.ravel())
+    counts[0] = 0
+
+    keep_ids = np.argsort(counts)[::-1][:keep_num]
+    keep_ids = [i for i in keep_ids if counts[i] > 0]
+
+    if len(keep_ids) == 0:
+        return np.zeros_like(mask, dtype=np.uint8)
+
+    return np.isin(lab, keep_ids).astype(np.uint8)
+
+def close_fill_2d(mask_dhw, closing_iterations=2):
+    out = np.zeros_like(mask_dhw, dtype=np.uint8)
+    structure = generate_binary_structure(rank=2, connectivity=2)
+
+    for z in range(mask_dhw.shape[0]):
+        m = mask_dhw[z].astype(bool)
+
+        if m.sum() == 0:
+            continue
+
+        m = binary_closing(
+            m,
+            structure=structure,
+            iterations=closing_iterations,
+        )
+
+        m = binary_fill_holes(m)
+
+        out[z] = m.astype(np.uint8)
+
+    return out.astype(np.uint8)
+
+def open_2d(mask_dhw, iterations=1):
+    opened = np.zeros_like(mask_dhw, dtype=np.uint8)
+    structure = generate_binary_structure(rank=2, connectivity=1)
+
+    for z in range(mask_dhw.shape[0]):
+        opened[z] = binary_opening(
+            mask_dhw[z].astype(bool),
+            structure=structure,
+            iterations=iterations,
+        ).astype(np.uint8)
+
+    return opened.astype(np.uint8)
+
+
+def remove_small_2d_components(mask_dhw, min_area=300):
+    out = np.zeros_like(mask_dhw, dtype=np.uint8)
+
+    for z in range(mask_dhw.shape[0]):
+        lab = cc_label(mask_dhw[z].astype(np.uint8), connectivity=2)
+
+        if lab.max() == 0:
+            continue
+
+        for cid in range(1, lab.max() + 1):
+            area = np.sum(lab == cid)
+            if area >= min_area:
+                out[z][lab == cid] = 1
+
+    return out.astype(np.uint8)
+
+
+def remove_small_components(mask, min_size=50):
+    lab = connected_components(mask)
+
+    if lab.max() == 0:
+        return mask.astype(np.uint8)
+
+    out = mask.astype(np.uint8).copy()
+
+    for cid in range(1, lab.max() + 1):
+        if np.sum(lab == cid) <= min_size:
+            out[lab == cid] = 0
+
+    return out.astype(np.uint8)
+
+
+def keep_largest_2d_component_per_slice(mask_dhw, min_area=300):
+    out = np.zeros_like(mask_dhw, dtype=np.uint8)
+
+    for z in range(mask_dhw.shape[0]):
+        lab = cc_label(mask_dhw[z].astype(np.uint8), connectivity=2)
+        if lab.max() == 0:
+            continue
+
+        counts = np.bincount(lab.ravel())
+        counts[0] = 0
+
+        largest_id = int(counts.argmax())
+        if counts[largest_id] >= min_area:
+            out[z][lab == largest_id] = 1
+
+    return out.astype(np.uint8)
+
+def postprocess_liver(pred_raw):
+    organ = pred_raw[0].copy()
+    tumor = pred_raw[1].copy()
+
+    # 1. Author-style: keep largest 3D liver component
+    organ = keep_largest_components(organ, keep_num=1)
+
+    # 2. Slice-wise cleanup
+    organ = open_2d(organ, iterations=1)
+    organ = keep_largest_2d_component_per_slice(organ, min_area=300)
+
+    # 3. Make organ mask fuller/smoother slice by slice
+    if USE_2D_CLOSE_FILL:
+        organ = close_fill_2d(organ, closing_iterations=CLOSING_ITERATIONS)
+
+    # 4. Tumor only inside final organ
+    tumor = tumor * organ
+
+    # 5. Remove tiny tumor components
+    tumor = remove_small_components(tumor, min_size=50)
+
+    return np.stack([organ, tumor], axis=0).astype(np.uint8)
+
+def gaussian_importance(tile_size, sigma_scale=1 / 8):
+    tmp = np.zeros(tile_size, dtype=np.float32)
+    center = tuple(i // 2 for i in tile_size)
+    tmp[center] = 1
+
+    sigmas = [i * sigma_scale for i in tile_size]
+    g = gaussian_filter(tmp, sigmas, mode="constant", cval=0)
+    g = g / g.max()
+    g[g == 0] = g[g != 0].min()
+
+    return torch.from_numpy(g.astype(np.float32))[None, None].to(DEVICE)
+
+
+def pad_to_tile(image_dhw, tile_size):
+    d, h, w = image_dhw.shape
+    td, th, tw = tile_size
+
+    pd = max(td - d, 0)
+    ph = max(th - h, 0)
+    pw = max(tw - w, 0)
+
+    padded = np.pad(image_dhw, ((0, pd), (0, ph), (0, pw)), mode="constant")
+    return padded, (d, h, w)
+
+
+@torch.no_grad()
+def predict_sliding(image_dhw, tile_size=INPUT_SIZE, overlap=OVERLAP):
+    image_padded, original_shape = pad_to_tile(image_dhw, tile_size)
+
+    d, h, w = image_padded.shape
+    td, th, tw = tile_size
+
+    stride_d = math.ceil(td * (1 - overlap))
+    stride_h = math.ceil(th * (1 - overlap))
+    stride_w = math.ceil(tw * (1 - overlap))
+
+    n_d = math.ceil((d - td) / stride_d) + 1
+    n_h = math.ceil((h - th) / stride_h) + 1
+    n_w = math.ceil((w - tw) / stride_w) + 1
+
+    probs = torch.zeros((1, 2, d, h, w), dtype=torch.float32, device=DEVICE)
+    counts = torch.zeros_like(probs)
+
+    gmap = gaussian_importance(tile_size)
+    task = torch.tensor([TASK_ID], dtype=torch.long, device=DEVICE)
+
+    total = n_d * n_h * n_w
+    counter = 0
+
+    for iz in range(n_d):
+        for iy in range(n_h):
+            for ix in range(n_w):
+                counter += 1
+                print(f"\rPatch {counter}/{total}", end="")
+
+                z0 = min(iz * stride_d, d - td)
+                y0 = min(iy * stride_h, h - th)
+                x0 = min(ix * stride_w, w - tw)
+
+                patch_np = image_padded[z0:z0+td, y0:y0+th, x0:x0+tw]
+                patch = torch.from_numpy(patch_np[None, None].astype(np.float32)).to(DEVICE)
+
+                if DEVICE.type == "cuda":
+                    with torch.amp.autocast("cuda"):
+                        pred = torch.sigmoid(model(patch, task))
+                else:
+                    pred = torch.sigmoid(model(patch, task))
+
+                probs[:, :, z0:z0+td, y0:y0+th, x0:x0+tw] += pred * gmap
+                counts[:, :, z0:z0+td, y0:y0+th, x0:x0+tw] += gmap
+
+    print()
+    probs = probs / counts.clamp_min(1e-6)
+
+    od, oh, ow = original_shape
+    probs = probs[:, :, :od, :oh, :ow]
+
+    return probs[0].cpu().numpy()
+
+
+def dice_np(pred, gt):
+    pred = pred.astype(bool)
+    gt = gt.astype(bool)
+    return float((2 * np.logical_and(pred, gt).sum() + 1) / (pred.sum() + gt.sum() + 1))
+
+
+def overlay_mask(ax, mask, color, alpha=0.35):
+    rgba = np.zeros((*mask.shape, 4), dtype=np.float32)
+    rgba[..., 0] = color[0]
+    rgba[..., 1] = color[1]
+    rgba[..., 2] = color[2]
+    rgba[..., 3] = mask.astype(np.float32) * alpha
+    ax.imshow(rgba)
+
+# ==========================================================
+# LOAD MODEL
+# ==========================================================
+print("Loading model...")
+model = UNet3D(num_classes=NUM_CLASSES, weight_std=True).to(DEVICE)
+
+ckpt = torch.load(CKPT_PATH, map_location="cpu")
+state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+state = {k[7:] if k.startswith("module.") else k: v for k, v in state.items()}
+
+model.load_state_dict(state, strict=True)
+model.eval()
+
+print("Loaded checkpoint:", CKPT_PATH)
+print("Device:", DEVICE)
+
+# ==========================================================
+# LOAD CASE
+# ==========================================================
+print("Image:", IMAGE_PATH)
+print("Label:", LABEL_PATH)
+
+image_nii = nib.load(IMAGE_PATH)
+label_nii = nib.load(LABEL_PATH)
+
+if nib.aff2axcodes(image_nii.affine) != ("R", "A", "S"):
+    image_nii = nib.as_closest_canonical(image_nii)
+    print("Converted image to RAS")
+
+if nib.aff2axcodes(label_nii.affine) != ("R", "A", "S"):
+    label_nii = nib.as_closest_canonical(label_nii)
+    print("Converted label to RAS")
+
+image_hwd_raw = np.asanyarray(image_nii.dataobj).astype(np.float32)
+label_hwd = np.asanyarray(label_nii.dataobj).astype(np.float32)
+
+print("Orientation:", nib.aff2axcodes(image_nii.affine))
+print("Image HWD:", image_hwd_raw.shape)
+print("Label HWD:", label_hwd.shape)
+print("Unique labels:", np.unique(label_hwd))
+zooms = image_nii.header.get_zooms()[:3]
+voxelspacing_dhw = (zooms[2], zooms[0], zooms[1])
+print("HD95 spacing DHW:", voxelspacing_dhw)
+
+image_dhw_raw = image_hwd_raw.transpose(2, 0, 1)
+image_dhw = truncate_ct(image_hwd_raw).transpose(2, 0, 1)
+
+gt_organ = (label_hwd >= 1).astype(np.uint8).transpose(2, 0, 1)
+gt_tumor = (label_hwd == 2).astype(np.uint8).transpose(2, 0, 1)
+
+# ==========================================================
+# INFERENCE + PP
+# ==========================================================
+pred_prob = predict_sliding(image_dhw)
+
+pred_raw = (pred_prob >= THRESHOLD).astype(np.uint8)
+
+if USE_PP:
+    pred_pp = postprocess_liver(pred_raw)
+else:
+    pred_pp = pred_raw.copy()
+
+pp_name = "Prediction after PP" if USE_PP else "Raw Prediction"
+
+
+organ_dice_raw = dice_np(pred_raw[0], gt_organ)
+organ_dice_pp = dice_np(pred_pp[0], gt_organ)
+tumor_dice_raw = dice_np(pred_raw[1], gt_tumor)
+tumor_dice_pp = dice_np(pred_pp[1], gt_tumor)
+
+organ_hd95_raw = hd95_np(pred_raw[0], gt_organ, voxelspacing_dhw)
+organ_hd95_pp = hd95_np(pred_pp[0], gt_organ, voxelspacing_dhw)
+tumor_hd95_raw = hd95_np(pred_raw[1], gt_tumor, voxelspacing_dhw)
+tumor_hd95_pp = hd95_np(pred_pp[1], gt_tumor, voxelspacing_dhw)
+
+print("\n========== Dice ==========")
+print(f"Organ Dice raw: {organ_dice_raw:.4f}")
+print(f"Organ Dice pp : {organ_dice_pp:.4f}")
+print(f"Tumor Dice raw: {tumor_dice_raw:.4f}")
+print(f"Tumor Dice pp : {tumor_dice_pp:.4f}")
+
+print("\n========== HD95 ==========")
+print("Organ HD95 raw:", organ_hd95_raw)
+print("Organ HD95 pp :", organ_hd95_pp)
+print("Tumor HD95 raw:", tumor_hd95_raw)
+print("Tumor HD95 pp :", tumor_hd95_pp)
+
+
+print("\n========== Voxels ==========")
+print("GT organ :", int(gt_organ.sum()))
+print("PP organ :", int(pred_pp[0].sum()))
+print("GT tumor :", int(gt_tumor.sum()))
+print("PP tumor :", int(pred_pp[1].sum()))
+
+if gt_tumor.sum() > 0:
+    slice_scores = gt_tumor.sum(axis=(1, 2))
+elif pred_pp[1].sum() > 0:
+    slice_scores = pred_pp[1].sum(axis=(1, 2))
+else:
+    slice_scores = gt_organ.sum(axis=(1, 2))
+
+default_z = int(np.argmax(slice_scores))
+print("Default z:", default_z, "Total slices:", image_dhw_raw.shape[0])
+
+# ==========================================================
+# VIEWER - 3 columns: Original | PP Prediction | GT
+# ==========================================================
+def show_slice(z):
+    img = image_dhw_raw[z]
+    img_show = np.clip(img, -200, 250)
+
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+
+    axes[0].imshow(img_show, cmap="gray")
+    axes[0].set_title(f"Original | z={z}")
+    axes[0].axis("off")
+
+    axes[1].imshow(img_show, cmap="gray")
+    overlay_mask(axes[1], pred_pp[0, z], color=(0, 1, 0), alpha=0.35)
+    overlay_mask(axes[1], pred_pp[1, z], color=(1, 0, 0), alpha=0.55)
+    axes[1].set_title(f"{pp_name}\norgan=green, tumor=red")
+    axes[1].axis("off")
+
+    axes[2].imshow(img_show, cmap="gray")
+    overlay_mask(axes[2], gt_organ[z], color=(0, 1, 0), alpha=0.35)
+    overlay_mask(axes[2], gt_tumor[z], color=(1, 0, 0), alpha=0.55)
+    axes[2].set_title("Ground Truth\norgan=green, tumor=red")
+    axes[2].axis("off")
+
+    plt.tight_layout()
+    plt.show()
+
+
+interact(
+    show_slice,
+    z=IntSlider(
+        value=default_z,
+        min=0,
+        max=image_dhw_raw.shape[0] - 1,
+        step=1,
+        description="z slice",
+        continuous_update=False,
+    )
+)
+

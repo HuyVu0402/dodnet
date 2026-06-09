@@ -119,8 +119,8 @@ for root, dirs, files in os.walk(args.img_folder_path):
         i2_file = root + i2
         predNII = nib.load(i2_file)
         labelNII = nib.load(i_file)
-        pred = predNII.get_data()
-        label = labelNII.get_data()
+        pred = np.asanyarray(predNII.dataobj)
+        label = np.asanyarray(labelNII.dataobj)
 
         # post-processing
 

@@ -12,8 +12,8 @@ from utils.pyt_utils import all_reduce_tensor, extant_file
 try:
     from apex.parallel import DistributedDataParallel, SyncBatchNorm
 except ImportError:
-    raise ImportError(
-        "Please install apex from https://www.github.com/nvidia/apex .")
+    DistributedDataParallel = None
+    SyncBatchNorm = None
 
 
 logger = get_logger()
@@ -50,8 +50,11 @@ class Engine(object):
             dist.init_process_group(backend="nccl", init_method='env://')
             self.devices = [i for i in range(self.world_size)]
         else:
-            gpus = os.environ["CUDA_VISIBLE_DEVICES"]
-            self.devices =  [i for i in range(len(gpus.split(',')))]
+            gpus = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+            if gpus.strip() == "":
+                self.devices = []
+            else:
+                self.devices = [i for i in range(len(gpus.split(',')))]
 
     def inject_default_parser(self):
         p = self.parser
@@ -66,14 +69,17 @@ class Engine(object):
 
     def data_parallel(self, model):
         if self.distributed:
-            model = DistributedDataParallel(model)
+            if DistributedDataParallel is None:
+                model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[self.local_rank])
+            else:
+                model = DistributedDataParallel(model)
         else:
             model = torch.nn.DataParallel(model)
         return model
 
-    def get_train_loader(self, train_dataset, collate_fn=None):
-        train_sampler = None
-        is_shuffle = True
+    def get_train_loader(self, train_dataset, sampler=None, collate_fn=None):
+        train_sampler = sampler
+        is_shuffle = sampler is None
         batch_size = self.args.batch_size
 
         if self.distributed:
@@ -124,7 +130,8 @@ class Engine(object):
         return self
 
     def __exit__(self, type, value, tb):
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         if type is not None:
             logger.warning(
                 "A exception occurred during Engine initialization, "

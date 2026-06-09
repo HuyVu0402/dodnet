@@ -16,8 +16,8 @@ spacing = {
     6: [1.5, 0.8, 0.8],
 }
 
-ori_path = './0123456'
-new_path = './0123456_spacing_same'
+ori_path = "D:\\Lộn xộn\\0123456"
+new_path = "D:\\Lộn xộn\\0123456_spacing_same"
 
 count = -1
 for root1, dirs1, _ in os.walk(ori_path):

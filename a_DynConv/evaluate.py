@@ -32,11 +32,13 @@ import nibabel as nib
 from math import ceil
 
 from engine import Engine
-from apex import amp
-from apex.parallel import convert_syncbn_model
+try:
+    from apex import amp
+    from apex.parallel import convert_syncbn_model
+except:
+    amp = None
 
 start = timeit.default_timer()
-
 
 def str2bool(v):
     if v.lower() in ('yes', 'true', 't', 'y', '1'):
@@ -45,7 +47,6 @@ def str2bool(v):
         return False
     else:
         raise argparse.ArgumentTypeError('Boolean value expected.')
-
 
 def get_arguments():
     """Parse all the arguments provided from the CLI.
@@ -81,8 +82,6 @@ def get_arguments():
 
     return parser
 
-
-
 def dice_score(preds, labels):  # on GPU
     assert preds.shape[0] == labels.shape[0], "predict & target batch size don't match"
     predict = preds.contiguous().view(preds.shape[0], -1)
@@ -116,10 +115,10 @@ def multi_net(net_list, img, task_id):
     # img = torch.from_numpy(img).cuda()
 
     padded_prediction = net_list[0](img, task_id)
-    padded_prediction = F.sigmoid(padded_prediction)
+    padded_prediction = torch.sigmoid(padded_prediction)
     for i in range(1, len(net_list)):
         padded_prediction_i = net_list[i](img, task_id)
-        padded_prediction_i = F.sigmoid(padded_prediction_i)
+        padded_prediction_i = torch.sigmoid(padded_prediction_i)
         padded_prediction += padded_prediction_i
     padded_prediction /= len(net_list)
     return padded_prediction#.cpu().data.numpy()
@@ -136,8 +135,8 @@ def predict_sliding(args, net_list, image, tile_size, classes, task_id):  # tile
     tile_rows = int(ceil((image_size[3] - tile_size[1]) / strideHW) + 1)  # strided convolution formula
     tile_cols = int(ceil((image_size[4] - tile_size[2]) / strideHW) + 1)
     # print("Need %i x %i x %i prediction tiles @ stride %i x %i px" % (tile_deps, tile_cols, tile_rows, strideD, strideHW))
-    full_probs = np.zeros((image_size[0], classes, image_size[2], image_size[3], image_size[4]))#.astype(np.float32)  # 1x4x155x240x240
-    count_predictions = np.zeros((image_size[0], classes, image_size[2], image_size[3], image_size[4]))#.astype(np.float32)
+    full_probs = np.zeros((image_size[0], classes, image_size[2], image_size[3], image_size[4])).astype(np.float32)  # 1x4x155x240x240
+    count_predictions = np.zeros((image_size[0], classes, image_size[2], image_size[3], image_size[4])).astype(np.float32)
     full_probs = torch.from_numpy(full_probs)
     count_predictions = torch.from_numpy(count_predictions)
 
@@ -155,7 +154,7 @@ def predict_sliding(args, net_list, image, tile_size, classes, task_id):  # tile
                 y1 = max(int(y2 - tile_size[1]), 0)  # for very few rows y1 underflows
 
                 img = image[:, :, d1:d2, y1:y2, x1:x2]
-                img = torch.from_numpy(img).cuda()
+                img = torch.from_numpy(img).to(next(net_list[0].parameters()).device)
 
                 prediction1 = multi_net(net_list, img, task_id)
                 prediction2 = torch.flip(multi_net(net_list, torch.flip(img, [2]), task_id), [2])
@@ -205,14 +204,10 @@ def save_nii(args, pred, label, name, affine): # bs, c, WHD
     seg_label = np.where(label_0 == 1, 1, seg_label)
     seg_label = np.where(label_1 == 1, 2, seg_label)
 
-    if name[0][0:3]!='cas':
-        seg_pred = seg_pred.transpose((0, 2, 3, 1))
-        seg_label = seg_label.transpose((0, 2, 3, 1))
-
     # save
     for tt in range(seg_pred.shape[0]):
-        seg_pred_tt = seg_pred[tt]
-        seg_label_tt = seg_label[tt]
+        seg_pred_tt = seg_pred[tt].transpose((1,2,0))
+        seg_label_tt = seg_label[tt].transpose((1,2,0))
         seg_pred_tt = nib.Nifti1Image(seg_pred_tt, affine=affine[tt])
         seg_label_tt = nib.Nifti1Image(seg_label_tt, affine=affine[tt])
         if not os.path.exists(args.save_path):
@@ -275,9 +270,6 @@ def validate(args, input_size, model, ValLoader, num_classes, engine):
             print('Sum: Task%d- loss:%.4f Organ:%.4f Tumor:%.4f' % (t, reduce_val_loss[t, 0], reduce_val_Dice[t, 0], reduce_val_Dice[t, 1]))
 
     return reduce_val_loss.mean(), reduce_val_Dice
-
-
-
 
 def main():
     """Create the model and start the training."""
@@ -344,7 +336,6 @@ def main():
 
         end = timeit.default_timer()
         print(end - start, 'seconds')
-
 
 if __name__ == '__main__':
     main()

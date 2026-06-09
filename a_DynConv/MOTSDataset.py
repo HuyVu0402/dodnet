@@ -12,7 +12,15 @@ import nibabel as nib
 from skimage.transform import resize
 import SimpleITK as sitk
 import math
-from batchgenerators.transforms import Compose
+
+
+def _nii_to_numpy(img):
+    # nibabel >= 5 removed get_data(); this preserves the on-disk dtype.
+    return np.asanyarray(img.dataobj)
+try:
+    from batchgenerators.transforms.abstract_transforms import Compose
+except ImportError:
+    from batchgenerators.transforms import Compose
 from batchgenerators.transforms.spatial_transforms import SpatialTransform, MirrorTransform
 from batchgenerators.transforms.color_transforms import BrightnessMultiplicativeTransform, GammaTransform, \
     BrightnessTransform, ContrastAugmentationTransform
@@ -22,7 +30,7 @@ from batchgenerators.transforms.resample_transforms import SimulateLowResolution
 
 class MOTSDataSet(data.Dataset):
     def __init__(self, root, list_path, max_iters=None, crop_size=(64, 192, 192), mean=(128, 128, 128), scale=True,
-                 mirror=True, ignore_label=255):
+                 mirror=True, ignore_label=255, tumor_crop_prob=0.6):
         self.root = root
         self.list_path = list_path
         self.crop_d, self.crop_h, self.crop_w = crop_size
@@ -30,10 +38,12 @@ class MOTSDataSet(data.Dataset):
         self.ignore_label = ignore_label
         self.mean = mean
         self.is_mirror = mirror
+        self.tumor_crop_prob = tumor_crop_prob
         self.img_ids = [i_id.strip().split() for i_id in open(self.root + self.list_path)]
-
-        if not max_iters == None:
-            self.img_ids = self.img_ids * int(np.ceil(float(max_iters) / len(self.img_ids)))
+        self.repeat = 1
+        if max_iters is not None:
+            # Avoid duplicating preprocessing work and log spam by repeating at indexing time.
+            self.repeat = int(np.ceil(float(max_iters) / len(self.img_ids)))
         self.files = []
 
         spacing = {
@@ -57,22 +67,26 @@ class MOTSDataSet(data.Dataset):
                 name = label_path[31 + 5:41 + 5]
             img_file = osp.join(self.root, image_path)
             label_file = osp.join(self.root, label_path)
-            label = nib.load(label_file).get_data()
-            if task_id == 1:
-                label = label.transpose((1, 2, 0))
+            label = _nii_to_numpy(nib.load(label_file))
             boud_h, boud_w, boud_d = np.where(label >= 1)
+            tumor_bbx = self._get_tumor_bbx(label, task_id)
             self.files.append({
                 "image": img_file,
                 "label": label_file,
                 "name": name,
                 "task_id": task_id,
                 "spacing": spacing[task_id],
-                "bbx": [boud_h, boud_w, boud_d]
+                "bbx": [boud_h, boud_w, boud_d],
+                "tumor_bbx": tumor_bbx,
             })
-        print('{} images are loaded!'.format(len(self.img_ids)))
+        if self.repeat == 1:
+            print('{} images are loaded!'.format(len(self.img_ids)))
+        else:
+            print('{} unique images are loaded! repeat={} (effective {} samples)'.format(
+                len(self.img_ids), self.repeat, len(self.img_ids) * self.repeat))
 
     def __len__(self):
-        return len(self.files)
+        return len(self.files) * self.repeat
 
     def truncate(self, CT, task_id):
         min_HU = -325
@@ -118,15 +132,31 @@ class MOTSDataSet(data.Dataset):
 
         return results_map
 
-    def locate_bbx(self, label, scaler, bbx):
+    def _get_tumor_bbx(self, label, task_id):
+        if task_id in [0, 1, 2, 3]:
+            tumor = (label == 2)
+        elif task_id in [4, 5]:
+            tumor = (label == 1)
+        else:
+            tumor = None
+
+        if tumor is None or not np.any(tumor):
+            return None
+        return list(np.where(tumor))
+
+    def locate_bbx(self, label, scaler, bbx, tumor_bbx=None):
 
         scale_d = int(self.crop_d * scaler)
         scale_h = int(self.crop_h * scaler)
         scale_w = int(self.crop_w * scaler)
 
         img_h, img_w, img_d = label.shape
-        # boud_h, boud_w, boud_d = np.where(label >= 1)
-        boud_h, boud_w, boud_d = bbx
+        # Prefer tumor-centered crops when tumor labels exist. This exposes the
+        # rare positive tumor voxels much more often during short training runs.
+        if tumor_bbx is not None and random.random() < self.tumor_crop_prob:
+            boud_h, boud_w, boud_d = tumor_bbx
+        else:
+            boud_h, boud_w, boud_d = bbx
         margin = 32  # pixels
 
         bbx_h_min = boud_h.min()
@@ -174,6 +204,11 @@ class MOTSDataSet(data.Dataset):
             d0 = random.randint(0, img_d - scale_d)
             h0 = random.randint(0, img_h - scale_h)
             w0 = random.randint(0, img_w - scale_w)
+
+        # Keep crop starts within valid bounds so all patches have consistent size.
+        d0 = int(np.clip(d0, 0, max(img_d - scale_d, 0)))
+        h0 = int(np.clip(h0, 0, max(img_h - scale_h, 0)))
+        w0 = int(np.clip(w0, 0, max(img_w - scale_w, 0)))
         d1 = d0 + scale_d
         h1 = h0 + scale_h
         w1 = w0 + scale_w
@@ -195,18 +230,14 @@ class MOTSDataSet(data.Dataset):
         return padded_img
 
     def __getitem__(self, index):
-        datafiles = self.files[index]
+        datafiles = self.files[index % len(self.files)]
         # read nii file
         imageNII = nib.load(datafiles["image"])
         labelNII = nib.load(datafiles["label"])
-        image = imageNII.get_data()
-        label = labelNII.get_data()
+        image = _nii_to_numpy(imageNII)
+        label = _nii_to_numpy(labelNII)
         name = datafiles["name"]
         task_id = datafiles["task_id"]
-
-        if task_id == 1:
-            image = image.transpose((1, 2, 0))
-            label = label.transpose((1, 2, 0))
 
         if self.scale and np.random.uniform() < 0.2:
             scaler = np.random.uniform(0.7, 1.4)
@@ -217,10 +248,39 @@ class MOTSDataSet(data.Dataset):
         label = self.pad_image(label, [self.crop_h * scaler, self.crop_w * scaler, self.crop_d * scaler])
 
         # print(datafiles["label"])
-        [h0, h1, w0, w1, d0, d1] = self.locate_bbx(label, scaler, datafiles["bbx"])
+        [h0, h1, w0, w1, d0, d1] = self.locate_bbx(
+            label, scaler, datafiles["bbx"], datafiles.get("tumor_bbx")
+        )
+        image_full = image
+        label_full = label
+
+        # Final safety clamp for crop bounds.
+        img_h, img_w, img_d = label.shape
+        h0 = int(np.clip(h0, 0, max(img_h - 1, 0)))
+        w0 = int(np.clip(w0, 0, max(img_w - 1, 0)))
+        d0 = int(np.clip(d0, 0, max(img_d - 1, 0)))
+        h1 = int(np.clip(h1, h0 + 1, img_h))
+        w1 = int(np.clip(w1, w0 + 1, img_w))
+        d1 = int(np.clip(d1, d0 + 1, img_d))
 
         image = image[h0: h1, w0: w1, d0: d1]
         label = label[h0: h1, w0: w1, d0: d1]
+
+        # Rare edge case: if random crop still collapses due corrupted metadata,
+        # fall back to a centered non-empty crop before resizing.
+        if image.shape[0] == 0 or image.shape[1] == 0 or image.shape[2] == 0:
+            target_h = min(int(max(1, round(self.crop_h * scaler))), img_h)
+            target_w = min(int(max(1, round(self.crop_w * scaler))), img_w)
+            target_d = min(int(max(1, round(self.crop_d * scaler))), img_d)
+            ch0 = max((img_h - target_h) // 2, 0)
+            cw0 = max((img_w - target_w) // 2, 0)
+            cd0 = max((img_d - target_d) // 2, 0)
+            ch1 = ch0 + target_h
+            cw1 = cw0 + target_w
+            cd1 = cd0 + target_d
+            image = image_full[ch0:ch1, cw0:cw1, cd0:cd1]
+            label = label_full[ch0:ch1, cw0:cw1, cd0:cd1]
+            print("Warning: fallback center crop for sample {}, task {}".format(name, task_id))
 
         image = self.truncate(image, task_id)
         label = self.id2trainId(label, task_id)
@@ -241,7 +301,9 @@ class MOTSDataSet(data.Dataset):
                 image = image[:, ::-1, :, :]
                 label = label[:, ::-1, :, :]
 
-        if scaler != 1:
+        # Defensive resize: even with scaler==1, near-boundary crops can be smaller
+        # if annotations are close to image edges.
+        if scaler != 1 or image.shape[1:] != (self.crop_d, self.crop_h, self.crop_w):
             image = resize(image, (1, self.crop_d, self.crop_h, self.crop_w), order=1, mode='constant', cval=0,
                            clip=True, preserve_range=True)
             label = resize(label, (2, self.crop_d, self.crop_h, self.crop_w), order=0, mode='edge', cval=0, clip=True,
@@ -251,7 +313,6 @@ class MOTSDataSet(data.Dataset):
         label = label.astype(np.float32)
 
         return image.copy(), label.copy(), name, task_id
-
 
 class MOTSValDataSet(data.Dataset):
     def __init__(self, root, list_path, max_iters=None, crop_size=(64, 256, 256), mean=(128, 128, 128), scale=False,
@@ -264,8 +325,9 @@ class MOTSValDataSet(data.Dataset):
         self.mean = mean
         self.is_mirror = mirror
         self.img_ids = [i_id.strip().split() for i_id in open(self.root + self.list_path)]
-        if not max_iters == None:
-            self.img_ids = self.img_ids * int(np.ceil(float(max_iters) / len(self.img_ids)))
+        self.repeat = 1
+        if max_iters is not None:
+            self.repeat = int(np.ceil(float(max_iters) / len(self.img_ids)))
         self.files = []
         spacing = {
             0: [0.8, 0.8, 1.5],
@@ -293,10 +355,14 @@ class MOTSValDataSet(data.Dataset):
                 "task_id": task_id,
                 "spacing": spacing[task_id]
             })
-        print('{} images are loaded!'.format(len(self.img_ids)))
+        if self.repeat == 1:
+            print('{} images are loaded!'.format(len(self.img_ids)))
+        else:
+            print('{} unique images are loaded! repeat={} (effective {} samples)'.format(
+                len(self.img_ids), self.repeat, len(self.img_ids) * self.repeat))
 
     def __len__(self):
-        return len(self.files)
+        return len(self.files) * self.repeat
 
     def truncate(self, CT, task_id):
         min_HU = -325
@@ -408,18 +474,14 @@ class MOTSValDataSet(data.Dataset):
         return padded_img
 
     def __getitem__(self, index):
-        datafiles = self.files[index]
+        datafiles = self.files[index % len(self.files)]
         # read nii file
         imageNII = nib.load(datafiles["image"])
         labelNII = nib.load(datafiles["label"])
-        image = imageNII.get_data()
-        label = labelNII.get_data()
+        image = _nii_to_numpy(imageNII)
+        label = _nii_to_numpy(labelNII)
         name = datafiles["name"]
         task_id = datafiles["task_id"]
-
-        if task_id == 1:
-            image = image.transpose((1, 2, 0))
-            label = label.transpose((1, 2, 0))
 
         image = self.pad_image(image, [self.crop_h, self.crop_w, self.crop_d])
         label = self.pad_image(label, [self.crop_h, self.crop_w, self.crop_d])
@@ -436,7 +498,6 @@ class MOTSValDataSet(data.Dataset):
         label = label.astype(np.float32)
 
         return image.copy(), label.copy(), name, task_id, labelNII.affine
-
 
 def get_train_transform():
     tr_transforms = []
@@ -458,7 +519,6 @@ def get_train_transform():
     # now we compose these transforms together
     tr_transforms = Compose(tr_transforms)
     return tr_transforms
-
 
 def my_collate(batch):
     image, label, name, task_id = zip(*batch)

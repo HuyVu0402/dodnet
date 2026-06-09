@@ -1,0 +1,9 @@
+torch
+numpy
+nibabel
+scipy
+scikit-image
+plotly
+trimesh
+gradio
+matplotlib
